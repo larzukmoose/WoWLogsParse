@@ -1,0 +1,15 @@
+# Credentials — never commit
+WarcraftLogsClient.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.pyc
