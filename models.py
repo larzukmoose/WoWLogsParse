@@ -124,6 +124,39 @@ class NaturesSwiftnessEvent:
 
 
 @dataclass
+class DebuffEvent:
+    time: int
+    fight_id: int
+    target_name: str
+    caster_name: str
+    ability_id: int
+    ability_name: str
+    event_type: str   # applydebuff | applydebuffstack | refreshdebuff | removedebuffstack | removedebuff
+    stack: int = 0    # new stack count for apply events; remaining count for removedebuffstack
+
+
+@dataclass
+class CastEvent:
+    time: int
+    fight_id: int
+    caster_name: str
+    target_name: str
+    ability_id: int
+    ability_name: str
+
+
+@dataclass
+class BuffEvent:
+    time: int
+    fight_id: int
+    target_name: str
+    source_actor_id: int   # may be a totem NPC; use RaidReport.resolve_actor_owner to get shaman
+    ability_id: int
+    ability_name: str
+    event_type: str  # applybuff | refreshbuff | removebuff
+
+
+@dataclass
 class SpellCastRecord:
     """Generic record for a direct spell cast on a target, used by clutch-cast analyzers."""
     caster_name: str
@@ -169,8 +202,12 @@ class RaidReport:
     fights: dict[int, FightReport] = field(default_factory=dict)
     ns_events: list[NaturesSwiftnessEvent] = field(default_factory=list)
     spell_cast_records: list[SpellCastRecord] = field(default_factory=list)
+    debuff_events: list[DebuffEvent] = field(default_factory=list)
+    warrior_cast_events: list[CastEvent] = field(default_factory=list)
+    totem_buff_events: list[BuffEvent] = field(default_factory=list)
     actors_by_id: dict[int, str] = field(default_factory=dict)
     abilities_by_id: dict[int, str] = field(default_factory=dict)
+    pet_owner_by_actor_id: dict[int, int] = field(default_factory=dict)
 
     def __post_init__(self):
         self._populate_abilities()
@@ -186,6 +223,16 @@ class RaidReport:
 
     def get_actor(self, actor_id: int) -> str:
         return self.actors_by_id.get(actor_id, str(actor_id))
+
+    def add_pet_owner(self, actor_id: int, owner_actor_id: int):
+        self.pet_owner_by_actor_id[actor_id] = owner_actor_id
+
+    def resolve_actor_owner(self, actor_id: int) -> str:
+        """If actor_id belongs to a pet/totem, return its owner's name; otherwise return the actor's name."""
+        owner_id = self.pet_owner_by_actor_id.get(actor_id)
+        if owner_id is not None:
+            return self.get_actor(owner_id)
+        return self.get_actor(actor_id)
 
     def get_ability(self, ability_id: int) -> str:
         return self.abilities_by_id.get(ability_id, str(ability_id))
@@ -219,6 +266,30 @@ class RaidReport:
             9856: "Regrowth (Rank 7)", 9857: "Regrowth (Rank 8)", 9858: "Regrowth (Rank 9)",
             26980: "Regrowth (Rank 10)",
             18562: "Swiftmend",
+            # Warrior — Sunder Armor
+            7386: "Sunder Armor (Rank 1)", 7405: "Sunder Armor (Rank 2)", 8380: "Sunder Armor (Rank 3)",
+            11596: "Sunder Armor (Rank 4)", 11597: "Sunder Armor (Rank 5)",
+            # Warrior — Expose Armor
+            8647: "Expose Armor (Rank 1)", 8649: "Expose Armor (Rank 2)", 8650: "Expose Armor (Rank 3)",
+            11197: "Expose Armor (Rank 4)", 11198: "Expose Armor (Rank 5)",
+            # Warrior — Demoralizing Shout
+            1160: "Demoralizing Shout (Rank 1)", 6190: "Demoralizing Shout (Rank 2)",
+            11554: "Demoralizing Shout (Rank 3)", 11555: "Demoralizing Shout (Rank 4)", 11556: "Demoralizing Shout (Rank 5)",
+            # Warrior — Bloodthirst
+            23881: "Bloodthirst (Rank 1)", 23892: "Bloodthirst (Rank 2)",
+            23893: "Bloodthirst (Rank 3)", 23894: "Bloodthirst (Rank 4)",
+            # Warrior — Heroic Strike
+            78: "Heroic Strike (Rank 1)", 284: "Heroic Strike (Rank 2)", 285: "Heroic Strike (Rank 3)",
+            1608: "Heroic Strike (Rank 4)", 11564: "Heroic Strike (Rank 5)", 11565: "Heroic Strike (Rank 6)",
+            11566: "Heroic Strike (Rank 7)", 25286: "Heroic Strike (Rank 8)", 29707: "Heroic Strike (Rank 9)",
+            # Warrior — Hamstring
+            1715: "Hamstring (Rank 1)", 7372: "Hamstring (Rank 2)", 7373: "Hamstring (Rank 3)", 25212: "Hamstring (Rank 4)",
+            # Shaman — Windfury Totem buff (applied to party members) — ID 10610 confirmed from live logs
+            10610: "Windfury Totem",
+            # Shaman — Grace of Air buff (applied to party members)
+            8835: "Grace of Air", 10627: "Grace of Air (Rank 2)", 25359: "Grace of Air (Rank 3)",
+            # Shaman — Tranquil Air buff (applied to party members)
+            25909: "Tranquil Air",
         }
         self.abilities_by_id.update(abilities)
 

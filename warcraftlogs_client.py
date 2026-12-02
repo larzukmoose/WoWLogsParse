@@ -146,3 +146,11 @@ def fetch_damage_taken_for_fight(token: str, report_id: str, fight_id: int, star
 
 def fetch_totem_buffs_for_fight(token: str, report_id: str, fight_id: int, start_time: int, end_time: int, ability_id: int) -> list[dict]:
     return _fetch_paginated(token, report_id, fight_id, start_time, end_time, "Buffs", BUFF_EVENT_QUERY_LIMIT, ability_id=ability_id)
+
+
+def fetch_debuffs_for_fight(token: str, report_id: str, fight_id: int, start_time: int, end_time: int, ability_id: int) -> list[dict]:
+    return _fetch_paginated(token, report_id, fight_id, start_time, end_time, "Debuffs", BUFF_EVENT_QUERY_LIMIT, ability_id=ability_id)
+
+
+def fetch_casts_for_fight(token: str, report_id: str, fight_id: int, start_time: int, end_time: int, ability_id: int) -> list[dict]:
+    return _fetch_paginated(token, report_id, fight_id, start_time, end_time, "Casts", BUFF_EVENT_QUERY_LIMIT, ability_id=ability_id)

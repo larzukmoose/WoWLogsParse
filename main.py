@@ -5,10 +5,15 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import warcraftlogs_client as wlc
-from models import RaidReport, FightReport, NaturesSwiftnessEvent, HealEvent, HealthPointEvent, SpellCastRecord
+from models import (
+    RaidReport, FightReport, NaturesSwiftnessEvent, HealEvent, HealthPointEvent,
+    SpellCastRecord, DebuffEvent, CastEvent, BuffEvent,
+)
 from analyzers.natures_swiftness import NaturesSwiftnessAnalyzer
 from analyzers.clutch_heals import ClutchHealsAnalyzer
 from analyzers.unified_clutch import UnifiedClutchAnalyzer
+from analyzers.sunder import SunderAnalyzer
+from analyzers.totem_uptime import TotemUptimeAnalyzer
 
 CLIENT_JSON_FILE = "WarcraftLogsClient.json"
 CLIENT_JSON_URL = "https://www.warcraftlogs.com/api/clients"
@@ -16,6 +21,23 @@ CLIENT_JSON_URL = "https://www.warcraftlogs.com/api/clients"
 TOTEM_WINDFURY_ABILITY_ID = 10610
 POWER_WORD_SHIELD_IDS = [17, 592, 600, 3747, 6065, 6066, 10898, 10899, 10900, 10901]
 CHAIN_HEAL_IDS = {1064, 10622, 10623}
+
+# Max-rank IDs only — confirmed by user that only highest rank is used in endgame logs
+SUNDER_ARMOR_ID = 11597          # Rank 5
+EXPOSE_ARMOR_ID = 11198          # Rank 5
+DEMO_SHOUT_ID = 11556            # Rank 5
+BLOODTHIRST_ID = 23894           # Rank 4
+HEROIC_STRIKE_IDS = [25286, 29707]  # Rank 8 and 9 (R9 needs quest; include both)
+HAMSTRING_ID = 25212             # Rank 4
+
+WARRIOR_DEBUFF_IDS = [SUNDER_ARMOR_ID, EXPOSE_ARMOR_ID]
+WARRIOR_CAST_IDS = [SUNDER_ARMOR_ID, DEMO_SHOUT_ID, BLOODTHIRST_ID, HAMSTRING_ID] + HEROIC_STRIKE_IDS
+
+# Buff IDs for the auras applied to party members — verified against live logs
+WINDFURY_BUFF_IDS = [10610]
+GRACE_OF_AIR_BUFF_IDS = [25289, 26121]  # 25289 = Rank 3 confirmed; 26121 = possible alt rank (Catducky/Flakjacket)
+TRANQUIL_AIR_BUFF_IDS = [24932]   # confirmed from live logs
+TOTEM_BUFF_IDS = WINDFURY_BUFF_IDS + GRACE_OF_AIR_BUFF_IDS + TRANQUIL_AIR_BUFF_IDS
 
 
 def mark_chain_heal_bounces(raid_report: RaidReport):
@@ -63,7 +85,7 @@ def load_credentials(client_id: str, client_secret: str) -> tuple[str, str]:
     )
 
 
-def build_raid_report(token: str, report_id: str, fight_id_filter: int = None) -> RaidReport:
+def build_raid_report(token: str, report_id: str, fight_id_filter: int = None, analyzer: str = None) -> RaidReport:
     print(f"Fetching report metadata for {report_id}...")
     metadata = wlc.fetch_report_metadata(token, report_id)
     report_data = metadata["data"]["reportData"]["report"]
@@ -80,8 +102,13 @@ def build_raid_report(token: str, report_id: str, fight_id_filter: int = None) -
 
     for actor in report_data["masterData"]["actors"]:
         raid_report.add_actor(actor["id"], actor["name"])
+        if actor.get("petOwner") is not None:
+            raid_report.add_pet_owner(actor["id"], actor["petOwner"])
 
     fight_ids = [fight_id_filter] if fight_id_filter else list(raid_report.fights.keys())
+
+    fetch_warrior_data = analyzer == "sunder"
+    fetch_totem_data = analyzer == "totems"
 
     # Fetch NS casts (Shaman + Druid in parallel inside fetch_ns_casts)
     print("Fetching Nature's Swiftness casts...")
@@ -95,28 +122,57 @@ def build_raid_report(token: str, report_id: str, fight_id_filter: int = None) -
         )
         raid_report.ns_events.append(ns_event)
 
-    # Fetch heals, damage taken, and totem buffs per fight in parallel
-    print("Fetching heal, damage, and buff events per fight...")
+    # Fetch heals, damage taken, and buff/debuff events per fight in parallel
+    if fetch_warrior_data:
+        print("Fetching heal, damage, buff, and warrior debuff/cast events per fight...")
+    elif fetch_totem_data:
+        print("Fetching heal, damage, buff, and totem buff events per fight...")
+    else:
+        print("Fetching heal, damage, and buff events per fight...")
 
-    def fetch_fight_data(fight_id: int):
+    def fetch_fight_data(fight_id: int) -> dict:
         fight = raid_report.get_fight(fight_id)
         heals = wlc.fetch_heals_for_fight(token, report_id, fight_id, 0, fight.end_time)
         damage = wlc.fetch_damage_taken_for_fight(token, report_id, fight_id, 0, fight.end_time)
-        windfury_buffs = wlc.fetch_totem_buffs_for_fight(token, report_id, fight_id, 0, fight.end_time, TOTEM_WINDFURY_ABILITY_ID)
-        # Fetch PW:S buff applications sequentially — one per rank — to avoid rate-limit bursts
+
+        # PW:S buff applications (sequential per rank to avoid rate-limit bursts)
         pws_buffs = []
         for aid in POWER_WORD_SHIELD_IDS:
             pws_buffs.extend(wlc.fetch_totem_buffs_for_fight(token, report_id, fight_id, 0, fight.end_time, aid))
-        return fight_id, heals, damage, windfury_buffs, pws_buffs
 
-    # cap at 4 concurrent fights to stay well within the API rate limit
+        sunder_debuffs = []
+        expose_debuffs = []
+        warrior_casts = []
+        if fetch_warrior_data:
+            sunder_debuffs = wlc.fetch_debuffs_for_fight(token, report_id, fight_id, 0, fight.end_time, SUNDER_ARMOR_ID)
+            expose_debuffs = wlc.fetch_debuffs_for_fight(token, report_id, fight_id, 0, fight.end_time, EXPOSE_ARMOR_ID)
+            for aid in WARRIOR_CAST_IDS:
+                warrior_casts.extend(wlc.fetch_casts_for_fight(token, report_id, fight_id, 0, fight.end_time, aid))
+
+        totem_buffs = []
+        if fetch_totem_data:
+            for aid in TOTEM_BUFF_IDS:
+                totem_buffs.extend(wlc.fetch_totem_buffs_for_fight(token, report_id, fight_id, 0, fight.end_time, aid))
+
+        return {
+            "fight_id": fight_id,
+            "heals": heals,
+            "damage": damage,
+            "pws_buffs": pws_buffs,
+            "sunder_debuffs": sunder_debuffs,
+            "expose_debuffs": expose_debuffs,
+            "warrior_casts": warrior_casts,
+            "totem_buffs": totem_buffs,
+        }
+
     with ThreadPoolExecutor(max_workers=min(4, len(fight_ids))) as executor:
         futures = {executor.submit(fetch_fight_data, fid): fid for fid in fight_ids}
         for future in as_completed(futures):
-            fight_id, heals, damage, windfury_buffs, pws_buffs = future.result()
+            result = future.result()
+            fight_id = result["fight_id"]
             fight = raid_report.get_fight(fight_id)
 
-            for raw in heals:
+            for raw in result["heals"]:
                 if raw.get("type") != "heal":
                     continue  # ignore absorbs
                 source_name = raid_report.get_actor(raw["sourceID"])
@@ -150,7 +206,7 @@ def build_raid_report(token: str, report_id: str, fight_id_filter: int = None) -
                     )
                     fight.add_hp_event(hp_event)
 
-            for raw in damage:
+            for raw in result["damage"]:
                 if not raw.get("amount"):
                     continue
                 if raw.get("hitPoints") is None:
@@ -165,9 +221,7 @@ def build_raid_report(token: str, report_id: str, fight_id_filter: int = None) -
                 )
                 fight.add_hp_event(hp_event)
 
-            # windfury_buffs fetched but not yet processed (mirrors C# stub behavior)
-
-            for raw in pws_buffs:
+            for raw in result["pws_buffs"]:
                 if raw.get("type") != "applybuff":
                     continue
                 caster_name = raid_report.get_actor(raw["sourceID"])
@@ -182,6 +236,54 @@ def build_raid_report(token: str, report_id: str, fight_id_filter: int = None) -
                     fight_id=fight_id,
                 )
                 raid_report.spell_cast_records.append(record)
+
+            for raw in result["sunder_debuffs"] + result["expose_debuffs"]:
+                evt_type = raw.get("type", "")
+                if evt_type not in ("applydebuff", "applydebuffstack", "refreshdebuff", "removedebuffstack", "removedebuff"):
+                    continue
+                ability_id = raw.get("abilityGameID", 0)
+                raid_report.debuff_events.append(DebuffEvent(
+                    time=raw["timestamp"],
+                    fight_id=fight_id,
+                    target_name=raid_report.get_actor(raw["targetID"]),
+                    caster_name=raid_report.get_actor(raw["sourceID"]),
+                    ability_id=ability_id,
+                    ability_name=raid_report.get_ability(ability_id),
+                    event_type=evt_type,
+                    stack=raw.get("stack", 0),
+                ))
+
+            for raw in result["warrior_casts"]:
+                if raw.get("type") not in ("cast", "begincast"):
+                    continue
+                if raw.get("type") == "begincast":
+                    continue  # only count completed casts
+                ability_id = raw.get("abilityGameID", 0)
+                raid_report.warrior_cast_events.append(CastEvent(
+                    time=raw["timestamp"],
+                    fight_id=fight_id,
+                    caster_name=raid_report.get_actor(raw["sourceID"]),
+                    target_name=raid_report.get_actor(raw.get("targetID", 0)),
+                    ability_id=ability_id,
+                    ability_name=raid_report.get_ability(ability_id),
+                ))
+
+            for raw in result["totem_buffs"]:
+                evt_type = raw.get("type", "")
+                if evt_type not in ("applybuff", "refreshbuff", "removebuff"):
+                    continue
+                ability_id = raw.get("abilityGameID", 0)
+                # In vanilla WoW logs, totem aura buff events have sourceID == targetID
+                # (the recipient). We store target_name from targetID which is correct.
+                raid_report.totem_buff_events.append(BuffEvent(
+                    time=raw["timestamp"],
+                    fight_id=fight_id,
+                    target_name=raid_report.get_actor(raw["targetID"]),
+                    source_actor_id=raw.get("targetID", 0),  # sourceID == targetID in vanilla
+                    ability_id=ability_id,
+                    ability_name=raid_report.get_ability(ability_id),
+                    event_type=evt_type,
+                ))
 
     return raid_report
 
@@ -198,8 +300,8 @@ def main():
     parser.add_argument("--client-id", type=str, default=None, help="WarcraftLogs OAuth client ID")
     parser.add_argument("--client-secret", type=str, default=None, help="WarcraftLogs OAuth client secret")
     parser.add_argument(
-        "--analyzer", choices=["ns", "clutch", "unified"], default="ns",
-        help="ns: Nature's Swiftness only | clutch: all direct heals/shields | unified: combined ranked list (default: ns)"
+        "--analyzer", choices=["ns", "clutch", "unified", "sunder", "totems"], default="ns",
+        help="ns: Nature's Swiftness | clutch: direct heals/shields | unified: combined | sunder: warrior sunder analysis | totems: shaman totem uptime (default: ns)"
     )
     parser.add_argument(
         "--include-low-entry", action="store_true", default=False,
@@ -215,7 +317,7 @@ def main():
     client_id, client_secret = load_credentials(args.client_id, args.client_secret)
     token = wlc.get_token(client_id, client_secret)
 
-    raid_report = build_raid_report(token, args.report_id, fight_id_filter=args.fight_id)
+    raid_report = build_raid_report(token, args.report_id, fight_id_filter=args.fight_id, analyzer=args.analyzer)
     mark_chain_heal_bounces(raid_report)
 
     kwargs = dict(fight_id=args.fight_id, player_name=args.player_name, events_to_print=args.events_to_print)
@@ -226,6 +328,10 @@ def main():
         ClutchHealsAnalyzer().analyze(raid_report, include_low_entry=args.include_low_entry, **kwargs)
     elif args.analyzer == "unified":
         UnifiedClutchAnalyzer().analyze(raid_report, include_low_entry=args.include_low_entry, verbose=args.verbose, **kwargs)
+    elif args.analyzer == "sunder":
+        SunderAnalyzer().analyze(raid_report, **kwargs)
+    elif args.analyzer == "totems":
+        TotemUptimeAnalyzer().analyze(raid_report, **kwargs)
 
 
 if __name__ == "__main__":
